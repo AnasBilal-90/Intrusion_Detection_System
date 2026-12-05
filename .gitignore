@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+alerts.json
+alerts.csv
+# Local packet captures may contain sensitive network data.
+*.pcap
+*.pcapng

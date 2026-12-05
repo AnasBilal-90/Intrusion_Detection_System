@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scapy.all import ARP, Ether, ICMP, IP, Raw, TCP, wrpcap
+from scapy.all import ARP, Ether, ICMP, IP, Raw, TCP
 
 from config import DetectionConfig
 from dashboard import create_app
@@ -88,15 +88,21 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(self.alerts(), [])
 
     def test_offline_sniffer_reads_pcap_into_queue(self):
-        path = Path(self.directory.name) / "benign.pcap"
-        wrpcap(str(path), [Ether() / IP(src="192.0.2.1", dst="192.0.2.2") / ICMP()])
+        path = Path(__file__).parent / "fixtures" / "benign-syn-probes.pcap"
         packets = queue.Queue()
         sniffer = PacketSniffer(packets, pcap_path=str(path))
         sniffer.capture()
-        item = packets.get_nowait()
-        self.assertTrue(item.haslayer(IP))
-        self.assertTrue(sniffer.is_stop(packets.get_nowait()))
+        captured = 0
+        while True:
+            item = packets.get_nowait()
+            if sniffer.is_stop(item):
+                break
+            self.assertTrue(item.haslayer(IP))
+            self.detector.process(item)
+            captured += 1
+        self.assertEqual(captured, 3)
         self.assertIsNone(sniffer.error)
+        self.assertIn("TCP SYN scan", {a["attack_type"] for a in self.alerts()})
 
     def test_dashboard_is_read_only_and_exposes_alert_summary(self):
         self.logger.log(self.logger.create_alert(

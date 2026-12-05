@@ -43,8 +43,12 @@ Live capture and testing must take place in an isolated, authorized lab.
 Analyze an existing capture without opening a network interface:
 
 ```powershell
-python main.py --pcap .\sample.pcap --alerts .\alerts.json
+python main.py --pcap .\tests\fixtures\benign-syn-probes.pcap --scan-ports 3
 ```
+
+The included PCAP is a tiny synthetic fixture using documentation-only IP
+addresses and contains no payload data. Replace it with a capture you are
+authorized to analyze when using the offline reader.
 
 Monitor an authorized local interface (use the interface name reported by
 Scapy/Npcap):
@@ -74,10 +78,11 @@ Run the offline synthetic packet tests:
 python -m unittest discover -s tests -v
 ```
 
-The tests construct benign packets in memory and a temporary PCAP; they do not
-send traffic or generate scans/floods on a network. They cover probe patterns,
-ARP mapping changes, incomplete SYN flows, ICMP request rates, payload
-non-retention, and offline capture. No attack-generation or scanning
+The tests construct benign packets in memory and read a synthetic PCAP fixture;
+they do not send traffic or generate scans/floods on a network. The fixture
+uses documentation-only addresses and contains no payload data. Tests cover
+probe patterns, ARP mapping changes, incomplete SYN flows, ICMP request rates,
+payload non-retention, and offline capture. No attack-generation or scanning
 instructions are included.
 
 ## Modules

@@ -1,10 +1,65 @@
 """Read-only local Flask dashboard for persisted NIDS alerts."""
 
 import json
+import os
+import secrets
+import sqlite3
+from contextlib import closing
 from collections import Counter
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template_string
+from flask import Flask, abort, jsonify, redirect, render_template_string, request, session, url_for
+
+from auth import (
+    PASSWORD_MAX_LENGTH,
+    PASSWORD_MIN_LENGTH,
+    _DUMMY_PASSWORD_HASH,
+    csrf_token,
+    initialize_user_database,
+    login_required,
+    password_hash,
+    require_valid_csrf,
+    valid_username,
+    verify_password,
+)
+
+
+_AUTH_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#eef2f5"><title>{{ title }} | NIDS</title>
+<style>
+:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#172a3d;background:#eef2f5;font-synthesis:none}
+*{box-sizing:border-box}body{display:grid;min-height:100vh;place-items:center;margin:0;padding:24px}
+.auth{width:min(100%,410px);padding:30px;border:1px solid #d7e0e7;border-radius:13px;background:#fff;box-shadow:0 12px 30px rgb(22 43 61 / 7%)}
+.brand{display:flex;align-items:center;gap:11px;margin-bottom:26px}.mark{display:grid;width:38px;height:38px;place-items:center;border:1px solid #668299;border-radius:10px;background:#102a40;color:#89d7c8}
+.mark svg{width:21px;height:21px}.brand-name{font-size:15px;font-weight:720;letter-spacing:-.025em;color:#102a40}.brand-sub{margin-top:2px;color:#526579;font-size:11px;letter-spacing:.075em;text-transform:uppercase}
+h1{margin:0;color:#102a40;font-size:24px;letter-spacing:-.035em}.intro{margin:7px 0 23px;color:#526579;font-size:13px;line-height:1.55}
+label{display:block;margin:15px 0 6px;color:#33495d;font-size:12px;font-weight:650}
+input{width:100%;height:42px;padding:0 12px;border:1px solid #cbd6de;border-radius:7px;background:#fff;color:#172a3d;font:inherit;font-size:13px}
+input:focus{border-color:#155e9a;outline:3px solid rgb(21 94 154 / 18%)}.hint{margin:6px 0 0;color:#526579;font-size:11px;line-height:1.45}
+.submit{width:100%;height:42px;margin-top:22px;border:1px solid #102a40;border-radius:7px;background:#102a40;color:#fff;font:inherit;font-size:13px;font-weight:650;cursor:pointer}
+.submit:hover{background:#1b3c55}.error{margin:0 0 14px;padding:10px 12px;border:1px solid #e4b7b7;border-radius:7px;background:#fbeaea;color:#782929;font-size:12px;line-height:1.45}
+.switch{margin:20px 0 0;color:#526579;font-size:12px;text-align:center}.switch a{color:#155e9a;font-weight:650}.local{margin:18px 0 0;padding-top:14px;border-top:1px solid #e8edf1;color:#64788a;font-size:10px;line-height:1.5;text-align:center}
+button:focus-visible,a:focus-visible{outline:3px solid #155e9a;outline-offset:2px}
+</style></head>
+<body><main class="auth">
+<div class="brand"><div class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3.5 19 6v5.3c0 4.2-2.8 7.3-7 9.2-4.2-1.9-7-5-7-9.2V6l7-2.5Z" stroke="currentColor" stroke-width="1.6"/><path d="m8.7 12.2 2.1 2.1 4.7-4.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+<div><div class="brand-name">NIDS</div><div class="brand-sub">Signal desk</div></div></div>
+<h1>{{ title }}</h1><p class="intro">{{ intro }}</p>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<form method="post" autocomplete="on">
+<input type="hidden" name="csrf_token" value="{{ csrf }}">
+<label for="username">Username</label>
+<input id="username" name="username" type="text" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.-]{3,32}" autocomplete="username" value="{{ username }}" autofocus>
+{% if signup %}<p class="hint">3–32 characters: letters, numbers, period, underscore, or hyphen.</p>{% endif %}
+<label for="password">Password</label>
+<input id="password" name="password" type="password" required minlength="{{ min_password }}" maxlength="{{ max_password }}" autocomplete="{{ 'new-password' if signup else 'current-password' }}">
+{% if signup %}<p class="hint">Use at least {{ min_password }} characters. Passwords are stored as salted hashes.</p>{% endif %}
+<button class="submit" type="submit">{{ title }}</button>
+</form>
+<p class="switch">{% if signup %}Already registered? <a href="{{ url_for('login') }}">Sign in</a>{% else %}New to this dashboard? <a href="{{ url_for('signup') }}">Create an account</a>{% endif %}</p>
+<p class="local">Accounts are stored locally on this device. This dashboard is intended for loopback-only use.</p>
+</main></body></html>"""
 
 
 _PAGE = """<!doctype html>
@@ -86,6 +141,13 @@ FORM: Responsive operations console; the ledger and its filters, not decorative 
     .topline { display: flex; justify-content: space-between; align-items: center; gap: 16px; max-width: 1420px; margin: 0 auto 23px; }
     .crumb { color: var(--muted); font-size: 12px; }
     .top-actions { display: flex; align-items: center; gap: 9px; }
+    .account-name { max-width: 180px; overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+    .signout-form { margin: 0; }
+    .signout-button {
+      min-height: 35px; padding: 0 11px; border: 1px solid var(--rule); border-radius: 8px;
+      background: var(--surface); color: #33495d; font-size: 11px; font-weight: 620; cursor: pointer;
+    }
+    .signout-button:hover { border-color: #aebfcb; background: var(--surface-alt); }
     .read-only {
       display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px;
       border: 1px solid var(--rule); border-radius: 999px; background: var(--surface);
@@ -266,6 +328,11 @@ FORM: Responsive operations console; the ledger and its filters, not decorative 
       <div class="topline">
         <div class="crumb">Workspace <span aria-hidden="true">/</span> Overview</div>
         <div class="top-actions">
+          <span class="account-name">Signed in as {{ username }}</span>
+          <form class="signout-form" method="post" action="{{ url_for('logout') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="signout-button" type="submit">Sign out</button>
+          </form>
           <span class="read-only"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2" stroke="currentColor" stroke-width="1.7"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>Read-only</span>
           <button class="icon-button" id="refresh-button" type="button" aria-label="Refresh alert data" title="Refresh alert data">
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.1 9a6.5 6.5 0 0 1 10.8-2L20 12M4 12l3.1 5a6.5 6.5 0 0 0 10.8-2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -334,7 +401,7 @@ FORM: Responsive operations console; the ledger and its filters, not decorative 
   </div>
   <script>
     (() => {
-      const state = { alerts: [], total: 0 };
+      const state = { alerts: [], total: 0, hasData: false, loading: false };
       const severityOrder = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
       const severityColors = { CRITICAL: "critical", HIGH: "high", MEDIUM: "medium", LOW: "low" };
       const severityNames = { CRITICAL: "Critical", HIGH: "High", MEDIUM: "Medium", LOW: "Low" };
@@ -479,12 +546,48 @@ FORM: Responsive operations console; the ledger and its filters, not decorative 
         }).format(new Date());
         renderBreakdowns(data);
         renderRows();
+        state.hasData = true;
+      }
+
+      function renderUnavailable() {
+        if (state.hasData) {
+          $("updated-at").textContent = "Refresh failed; showing last loaded data";
+          return;
+        }
+        ["priority-count", "metric-total", "metric-priority", "metric-sources", "metric-types"]
+          .forEach((id) => { $(id).textContent = "Unavailable"; });
+        $("updated-at").textContent = "Alert data unavailable";
+        $("event-count").textContent = "Data unavailable";
+        ["type-list", "severity-list"].forEach((id) => {
+          const message = document.createElement("div");
+          message.className = "empty-chart";
+          message.textContent = "Could not load alert data.";
+          $(id).replaceChildren(message);
+        });
+        const row = document.createElement("tr");
+        row.className = "empty-row";
+        const cell = document.createElement("td");
+        cell.colSpan = 6;
+        const title = document.createElement("strong");
+        title.textContent = "Alert data unavailable";
+        const hint = document.createElement("span");
+        hint.textContent = "Check that the alert file is readable, then use Refresh to try again.";
+        cell.append(title, hint);
+        row.appendChild(cell);
+        $("alert-rows").replaceChildren(row);
       }
 
       async function refresh() {
+        if (state.loading) return;
+        state.loading = true;
         const error = $("error-banner");
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 8000);
         try {
-          const response = await fetch("/api/alerts", { headers: { Accept: "application/json" }, cache: "no-store" });
+          const response = await fetch("/api/alerts", {
+            headers: { Accept: "application/json" }, cache: "no-store",
+            signal: controller.signal
+          });
           if (!response.ok) throw new Error("Alert feed returned " + response.status);
           render(await response.json());
           error.classList.remove("visible");
@@ -492,6 +595,10 @@ FORM: Responsive operations console; the ledger and its filters, not decorative 
         } catch (_error) {
           error.textContent = "Alert data could not be refreshed. Check that the alert file is valid JSON and readable, then try again.";
           error.classList.add("visible");
+          renderUnavailable();
+        } finally {
+          window.clearTimeout(timeout);
+          state.loading = false;
         }
       }
 
@@ -508,7 +615,7 @@ FORM: Responsive operations console; the ledger and its filters, not decorative 
 
 def _read_alerts(path):
     try:
-        with path.open("r", encoding="utf-8") as file:
+        with path.open("r", encoding="utf-8-sig") as file:
             alerts = json.load(file)
     except FileNotFoundError:
         return []
@@ -535,15 +642,139 @@ def _dashboard_data(alerts):
     }
 
 
-def create_app(alerts_path="alerts.json"):
+def create_app(alerts_path="alerts.json", users_path=None):
     app = Flask(__name__)
     path = Path(alerts_path)
+    user_path = Path(users_path or os.environ.get("NIDS_USERS_DB", "users.sqlite3"))
+    app.secret_key = os.environ.get("NIDS_SECRET_KEY") or secrets.token_hex(32)
+    app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=False,
+    )
+    initialize_user_database(user_path)
+
+    @app.before_request
+    def protect_form_submissions():
+        if request.method == "POST":
+            require_valid_csrf()
+
+    @app.after_request
+    def set_security_headers(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.get("/signup")
+    def signup():
+        if session.get("user_id"):
+            return redirect(url_for("index"))
+        return render_template_string(
+            _AUTH_PAGE, title="Create your account",
+            intro="Create a local account to access this NIDS dashboard.",
+            signup=True, csrf=csrf_token(), username="",
+            min_password=PASSWORD_MIN_LENGTH, max_password=PASSWORD_MAX_LENGTH,
+            error=None,
+        )
+
+    @app.post("/signup")
+    def create_account():
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        error = None
+        status = 400
+        if not valid_username(username):
+            error = "Use 3–32 letters, numbers, periods, underscores, or hyphens for the username."
+        elif not PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH:
+            error = "Choose a password between {} and {} characters.".format(
+                PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH
+            )
+        else:
+            try:
+                with closing(sqlite3.connect(str(user_path), timeout=10)) as connection:
+                    with connection:
+                        cursor = connection.execute(
+                            "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                            (username, password_hash(password)),
+                        )
+                        user_id = cursor.lastrowid
+            except sqlite3.IntegrityError:
+                error = "That username is unavailable. Try another one."
+                status = 409
+            else:
+                session.clear()
+                session["user_id"] = user_id
+                session["username"] = username
+                csrf_token()
+                return redirect(url_for("index"))
+        return render_template_string(
+            _AUTH_PAGE, title="Create your account",
+            intro="Create a local account to access this NIDS dashboard.",
+            signup=True, csrf=csrf_token(), username=username,
+            min_password=PASSWORD_MIN_LENGTH, max_password=PASSWORD_MAX_LENGTH,
+            error=error,
+        ), status
+
+    @app.get("/login")
+    def login():
+        if session.get("user_id"):
+            return redirect(url_for("index"))
+        return render_template_string(
+            _AUTH_PAGE, title="Sign in",
+            intro="Sign in to review alerts recorded by this local NIDS.",
+            signup=False, csrf=csrf_token(), username="",
+            min_password=PASSWORD_MIN_LENGTH, max_password=PASSWORD_MAX_LENGTH,
+            error=None,
+        )
+
+    @app.post("/login")
+    def authenticate():
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        user = None
+        if valid_username(username):
+            with closing(sqlite3.connect(str(user_path), timeout=10)) as connection:
+                connection.row_factory = sqlite3.Row
+                user = connection.execute(
+                    "SELECT id, username, password_hash FROM users WHERE username = ?",
+                    (username,),
+                ).fetchone()
+        stored_hash = user["password_hash"] if user else _DUMMY_PASSWORD_HASH
+        password_valid = (
+            0 < len(password) <= PASSWORD_MAX_LENGTH
+            and verify_password(password, stored_hash)
+        )
+        if not user or not password_valid:
+            return render_template_string(
+                _AUTH_PAGE, title="Sign in",
+                intro="Sign in to review alerts recorded by this local NIDS.",
+                signup=False, csrf=csrf_token(), username=username,
+                min_password=PASSWORD_MIN_LENGTH, max_password=PASSWORD_MAX_LENGTH,
+                error="The username or password was not recognized.",
+            ), 401
+        session.clear()
+        session["user_id"] = user["id"]
+        session["username"] = user["username"]
+        csrf_token()
+        return redirect(url_for("index"))
+
+    @app.post("/logout")
+    @login_required
+    def logout():
+        session.clear()
+        return redirect(url_for("login"))
 
     @app.get("/")
+    @login_required
     def index():
-        return render_template_string(_PAGE)
+        return render_template_string(
+            _PAGE, username=session.get("username"), csrf_token=csrf_token()
+        )
 
     @app.get("/api/alerts")
+    @login_required
     def api_alerts():
         try:
             return jsonify(_dashboard_data(_read_alerts(path)))

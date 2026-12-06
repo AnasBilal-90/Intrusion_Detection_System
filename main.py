@@ -13,9 +13,11 @@ from sniffer import PacketSniffer
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Passive network intrusion detection")
-    source = parser.add_mutually_exclusive_group(required=True)
+    source = parser.add_mutually_exclusive_group()
     source.add_argument("--interface", help="authorized network interface to monitor")
     source.add_argument("--pcap", help="read an existing capture file (offline)")
+    source.add_argument("--list-interfaces", action="store_true",
+                        help="show interfaces recognized by Scapy/Npcap and exit")
     parser.add_argument("--alerts", default="alerts.json", help="JSON alert output path")
     parser.add_argument("--csv", help="optional CSV alert output path")
     parser.add_argument("--scan-ports", type=int, default=12)
@@ -31,6 +33,8 @@ def parse_args(argv=None):
     parser.add_argument("--dashboard", action="store_true", help="serve read-only dashboard on loopback")
     parser.add_argument("--dashboard-port", type=int, default=5000)
     args = parser.parse_args(argv)
+    if not (args.interface or args.pcap or args.list_interfaces):
+        parser.error("choose --interface, --pcap, or --list-interfaces")
     for name in ("scan_ports", "syn_threshold", "icmp_threshold", "payload_bytes", "queue_size"):
         if getattr(args, name) < 1:
             parser.error("--{} must be at least 1".format(name.replace("_", "-")))
@@ -44,6 +48,11 @@ def parse_args(argv=None):
 
 def run(argv=None):
     args = parse_args(argv)
+    if args.list_interfaces:
+        from scapy.all import conf
+        conf.ifaces.show()
+        return
+
     config = DetectionConfig(
         scan_unique_ports=args.scan_ports,
         scan_window_seconds=args.scan_window,
@@ -70,6 +79,9 @@ def run(argv=None):
         print("Dashboard available at http://127.0.0.1:{}".format(args.dashboard_port))
 
     capture_thread = sniffer.start()
+    if args.interface:
+        print("Starting live capture on {!r}. Press Ctrl+C to stop; detected suspicious activity will be reported here.".format(
+            args.interface), flush=True)
     try:
         while True:
             packet = packet_queue.get()
@@ -88,7 +100,10 @@ def run(argv=None):
                 detector.process(packet)
     capture_thread.join()
     if sniffer.error:
-        raise RuntimeError("packet capture failed: {}".format(sniffer.error)) from sniffer.error
+        message = "packet capture failed: {}".format(sniffer.error)
+        if args.interface:
+            message += " Run with --list-interfaces to see names recognized by Scapy/Npcap."
+        raise RuntimeError(message) from sniffer.error
     if sniffer.dropped_packets:
         print("Warning: dropped {} packets because the analysis queue was full.".format(
             sniffer.dropped_packets), file=sys.stderr)

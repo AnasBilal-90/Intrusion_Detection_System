@@ -46,7 +46,7 @@ class AlertLogger:
     def _write_json(self, alert):
         self.json_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with self.json_path.open("r", encoding="utf-8") as file:
+            with self.json_path.open("r", encoding="utf-8-sig") as file:
                 alerts = json.load(file)
             if not isinstance(alerts, list):
                 raise ValueError("alerts file must contain a JSON array")

@@ -14,7 +14,8 @@ analysis.
   injection-like indicators. Payload bytes are discarded after inspection and
   are never written to alerts or logs.
 - JSON alert history (`alerts.json` by default), with optional CSV output.
-- Optional read-only Flask dashboard bound to `127.0.0.1`.
+- Optional Flask dashboard bound to `127.0.0.1`, protected by local signup and
+  login, with a read-only alert API.
 - Configurable thresholds, time windows, payload bound, queue size, and
   repeatable source-IP exclusions.
 
@@ -54,12 +55,40 @@ Monitor an authorized local interface (use the interface name reported by
 Scapy/Npcap):
 
 ```powershell
-python main.py --interface "Ethernet" --dashboard
+python main.py --list-interfaces
+python main.py --interface "Intel(R) Wireless-AC 9560 160MHz" --dashboard
 ```
 
-The dashboard is available at `http://127.0.0.1:5000` and reads the alert JSON
-file only. It does not expose a network listener beyond loopback. `Ctrl+C`
-stops capture cleanly. Example threshold overrides:
+On the first dashboard visit, create a local username and password. Usernames
+are 3–32 letters, numbers, periods, underscores, or hyphens; passwords must be
+12–128 characters. Sign out from the dashboard when finished. Accounts are
+stored in the ignored `users.sqlite3` database; passwords are salted PBKDF2
+hashes, never plaintext. The dashboard and alert API require a logged-in
+session, and form submissions use CSRF tokens.
+All local accounts view the same alert feed; accounts protect dashboard access
+but do not partition alerts by user.
+
+The session-signing key is generated randomly each time the app starts unless
+`NIDS_SECRET_KEY` is configured, so active sessions are invalidated on restart
+by default. To preserve sessions across restarts in PowerShell, generate a
+private key and keep it in your environment (do not commit it):
+
+```powershell
+$env:NIDS_SECRET_KEY = (python -c "import secrets; print(secrets.token_hex(32))")
+```
+
+By default the account database is `users.sqlite3`; set `NIDS_USERS_DB` to
+choose another local path, preferably outside the repository. Keep the
+dashboard bound to loopback: this local account system is not intended for
+public or multi-host deployment.
+
+Use the exact interface name shown by `--list-interfaces`; Windows adapter
+aliases such as `Wi-Fi` may differ from the names Scapy/Npcap recognizes. Live
+capture continues quietly when there are no alerts, and prints alerts when
+indicators are detected. The dashboard is available at
+`http://127.0.0.1:5000` and reads alerts from the configured JSON file. It
+does not expose a network listener beyond loopback. `Ctrl+C` stops capture
+cleanly. Example threshold overrides:
 
 ```powershell
 python main.py --pcap .\sample.pcap --scan-ports 8 --scan-window 5 --syn-threshold 80 --icmp-threshold 80 --ignore-ip 192.0.2.10
@@ -93,3 +122,4 @@ instructions are included.
 - `logger.py`: console, JSON, and optional CSV alert logging.
 - `config.py`: detection defaults and severity levels.
 - `dashboard.py`: loopback-capable, read-only alert dashboard.
+- `auth.py`: local account database, salted password hashes, and session helpers.
